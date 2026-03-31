@@ -1,0 +1,369 @@
+// ============================================================
+//  SMART HOME SYSTEM — Arduino Uno  (FIXED)
+//
+//  ALL sensors handled here:
+//    HC-SR04  → pins 10 (TRIG), 11 (ECHO)
+//    DHT11    → pin 2
+//    LDR      → A1
+//    MQ Gas   → A0
+//    Flow     → pin 3  (interrupt)
+//    Button   → pin 4  (INPUT_PULLUP — wire button between pin 4 and GND)
+//    Relay    → pin 7
+//    Buzzer   → pin 9
+//    Servo    → pin 6
+//
+//  Serial TX → NodeMCU RX  (every 1 s):
+//    ldr,gas,temp,humidity,waterMl,relayState,ldrAutoMode,distanceCm
+//
+//  Serial RX ← NodeMCU TX  (on demand):
+//    RELAY_ON | RELAY_OFF | AUTO_MODE | RESET_WATER
+//    DOOR_OPEN | DOOR_CLOSE | DOOR_AUTO
+//
+//  BUG FIXES
+//  ---------
+//  FIX 1: Button — rewired for INPUT_PULLUP (LOW = pressed). Debounce
+//          logic rewritten with correct edge detection. Button now
+//          reliably toggles relay AND beeps.
+//  FIX 2: handleBuzzer() moved OUT of 1-second block → runs every loop
+//          so buzzer patterns are smooth and accurate.
+//  FIX 3: Water alarm re-arms every 15 s while water stays low.
+//          Previously it only ran inside the 1-second send block,
+//          so the pattern was effectively a 1-second "blip" not a
+//          10-second alarm.
+//  FIX 4: LDR read into a single shared variable per loop — no double-
+//          read. setRelay() helper keeps relay pin and relayState in sync.
+//  FIX 5: Door manual-override flag (doorManualMode) added.
+//          DOOR_OPEN / DOOR_CLOSE from web dashboard locks out the
+//          ultrasonic auto-logic until DOOR_AUTO is received.
+// ============================================================
+
+#include <DHT.h>
+#include <Servo.h>
+
+// ---- Pin definitions ----
+#define TRIG_PIN       10
+#define ECHO_PIN       11
+#define SERVO_PIN       6
+#define DHTPIN          2
+#define LDR_PIN        A1
+#define GAS_PIN        A0
+#define FLOW_PIN        3   // Must be interrupt-capable (pin 2 or 3 on Uno)
+#define RELAY_PIN       7
+#define BUZZER_PIN      9
+// Wire button between pin 4 and GND; INPUT_PULLUP means LOW = pressed
+#define BUTTON_PIN      4
+
+// ---- Thresholds ----
+#define LDR_NIGHT_THRESHOLD  400
+#define GAS_THRESHOLD        400
+#define TEMP_THRESHOLD       35.0f
+#define WATER_LOW_ML         30.0f
+#define WATER_INITIAL_ML    500.0f
+#define DOOR_DISTANCE_CM      5.0f
+
+// ---- Flow calibration (YF-S201: ~7.5 pulses/s per L/min) ----
+#define ML_PER_PULSE  2.222f
+
+// ---- Buzzer modes ----
+// 0 = silent
+// 1 = single short beep  (80 ms, button confirmation)
+// 2 = water-low alarm    (500/200 ms pattern, 10 s, re-arms every 15 s)
+// 3 = gas / temp alert   (3 rapid beeps, 750 ms total)
+
+// ============================================================
+DHT   dht(DHTPIN, DHT11);
+Servo doorServo;
+
+// ---- Flow sensor ISR ----
+volatile unsigned long pulseCount = 0;
+void flowPulse() { pulseCount++; }
+
+// ---- Live sensor values ----
+int   ldrValue      = 0;
+int   gasValue      = 0;
+float tempC         = 0.0f;
+float humidity      = 0.0f;
+float distanceCm    = 999.0f;
+float totalVolumeMl = WATER_INITIAL_ML;
+
+// ---- Relay / LDR ----
+bool relayState  = false;
+bool ldrAutoMode = true;
+
+// ---- Door ----
+bool doorOpen       = false;
+bool doorManualMode = false;  // true = web has manual control; ultrasonic won't override
+
+// ---- Buzzer ----
+int           buzzerMode      = 0;
+unsigned long buzzerStartTime = 0;
+unsigned long lastWaterAlarm  = 0;   // tracks when last water alarm was fired
+
+// ---- Button debounce (INPUT_PULLUP) ----
+bool          buttonWasPressed = false;  // stable pressed state last iteration
+bool          rawButtonPrev    = HIGH;   // raw pin reading last iteration
+unsigned long lastDebounceTime = 0;
+#define DEBOUNCE_MS 50
+
+// ---- Timers ----
+unsigned long previousSendMillis = 0;
+unsigned long previousFlowMillis = 0;
+#define SEND_INTERVAL 1000UL
+
+// ============================================================
+//  Ultrasonic distance
+// ============================================================
+float getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long d = pulseIn(ECHO_PIN, HIGH, 30000UL);  // 30 ms timeout
+  return (d == 0) ? 999.0f : d * 0.034f / 2.0f;
+}
+
+// ============================================================
+//  Relay helper — keeps pin and flag in sync
+// ============================================================
+void setRelay(bool on) {
+  relayState = on;
+  // Standard active-HIGH 5 V relay module: HIGH = coil ON = load ON
+  // If your module is active-LOW, swap HIGH <-> LOW here
+  digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+}
+
+// ============================================================
+//  Door helpers
+// ============================================================
+void openDoor()  { doorServo.write(90); doorOpen = true;  }
+void closeDoor() { doorServo.write(0);  doorOpen = false; }
+
+// ============================================================
+//  Buzzer — non-blocking, call every loop()
+//
+//  Priority: mode 2 (water) > mode 3 (gas/temp) > mode 1 (button)
+//  A higher-priority alarm won't be interrupted by a lower one.
+// ============================================================
+void startBuzzer(int mode) {
+  if (mode == 1 && buzzerMode >= 2) return;  // don't override alarms
+  if (mode == 3 && buzzerMode == 2) return;
+
+  buzzerMode      = mode;
+  buzzerStartTime = millis();
+
+  if (mode == 1) {
+    tone(BUZZER_PIN, 2000, 80);  // tone() is non-blocking with duration
+    // handleBuzzer() will clear mode after 80 ms
+  }
+}
+
+void handleBuzzer() {
+  unsigned long elapsed = millis() - buzzerStartTime;
+
+  switch (buzzerMode) {
+
+    case 0:
+      break;  // silent
+
+    case 1:
+      // Button beep — clear after 80 ms
+      if (elapsed >= 80UL) {
+        noTone(BUZZER_PIN);
+        buzzerMode = 0;
+      }
+      break;
+
+    case 2:
+      // Water-low alarm: 500 ms ON / 200 ms OFF, auto-off after 10 s
+      if (elapsed >= 10000UL) {
+        noTone(BUZZER_PIN);
+        buzzerMode     = 0;
+        lastWaterAlarm = millis();   // record so we can re-arm after 15 s
+        break;
+      }
+      if ((elapsed % 700UL) < 500UL) {
+        tone(BUZZER_PIN, 1500);
+      } else {
+        noTone(BUZZER_PIN);
+      }
+      break;
+
+    case 3:
+      // Gas/temp: 3 rapid beeps, 750 ms total
+      if (elapsed >= 750UL) {
+        noTone(BUZZER_PIN);
+        buzzerMode = 0;
+        break;
+      }
+      if ((elapsed % 250UL) < 150UL) {
+        tone(BUZZER_PIN, 2500);
+      } else {
+        noTone(BUZZER_PIN);
+      }
+      break;
+  }
+}
+
+// ============================================================
+//  setup()
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+  dht.begin();
+
+  pinMode(TRIG_PIN,   OUTPUT);
+  pinMode(ECHO_PIN,   INPUT);
+  pinMode(LDR_PIN,    INPUT);
+  pinMode(GAS_PIN,    INPUT);
+  pinMode(FLOW_PIN,   INPUT_PULLUP);
+  pinMode(RELAY_PIN,  OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);  // LOW = pressed
+
+  digitalWrite(RELAY_PIN,  LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  doorServo.attach(SERVO_PIN);
+  doorServo.write(0);  // start closed
+
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulse, FALLING);
+
+  rawButtonPrev = digitalRead(BUTTON_PIN);  // seed debounce state
+}
+
+// ============================================================
+//  loop()
+// ============================================================
+void loop() {
+  unsigned long now = millis();
+
+  // ── handleBuzzer MUST be first — runs every single loop iteration ──
+  handleBuzzer();
+
+  // ----------------------------------------------------------
+  // 1. Read sensors every loop
+  // ----------------------------------------------------------
+  ldrValue   = analogRead(LDR_PIN);
+  gasValue   = analogRead(GAS_PIN);
+  distanceCm = getDistance();
+  // DHT11 is slow and polled inside the 1-second block below
+
+  // ----------------------------------------------------------
+  // 2. Flow — accumulate volume every second
+  // ----------------------------------------------------------
+  if (now - previousFlowMillis >= 1000UL) {
+    previousFlowMillis = now;
+
+    noInterrupts();
+    unsigned long pulses = pulseCount;
+    pulseCount = 0;
+    interrupts();
+
+    totalVolumeMl -= (float)pulses * ML_PER_PULSE;
+    if (totalVolumeMl < 0.0f) totalVolumeMl = 0.0f;
+  }
+
+  // ----------------------------------------------------------
+  // 3. Button debounce (INPUT_PULLUP: LOW = pressed)
+  //    Detects falling edge only (released → pressed)
+  // ----------------------------------------------------------
+  bool rawBtn = digitalRead(BUTTON_PIN);
+
+  if (rawBtn != rawButtonPrev) {
+    lastDebounceTime = now;          // any change resets timer
+  }
+  rawButtonPrev = rawBtn;
+
+  if ((now - lastDebounceTime) >= DEBOUNCE_MS) {
+    bool stablePressed = (rawBtn == LOW);   // stable for >= 50 ms
+
+    if (stablePressed && !buttonWasPressed) {
+      // ── Falling edge confirmed: button just pressed ──
+      ldrAutoMode = false;           // switch to manual
+      setRelay(!relayState);         // toggle bulb
+      startBuzzer(1);                // confirmation beep
+    }
+    buttonWasPressed = stablePressed;
+  }
+
+  // ----------------------------------------------------------
+  // 4. Serial commands from NodeMCU (web dashboard)
+  // ----------------------------------------------------------
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+
+    if      (cmd == "RELAY_ON")   { ldrAutoMode = false; setRelay(true);  }
+    else if (cmd == "RELAY_OFF")  { ldrAutoMode = false; setRelay(false); }
+    else if (cmd == "AUTO_MODE")  { ldrAutoMode = true;  }
+    else if (cmd == "RESET_WATER"){ totalVolumeMl = WATER_INITIAL_ML; }
+    else if (cmd == "DOOR_OPEN")  { doorManualMode = true;  openDoor();  }
+    else if (cmd == "DOOR_CLOSE") { doorManualMode = true;  closeDoor(); }
+    else if (cmd == "DOOR_AUTO")  { doorManualMode = false; }  // release manual lock
+  }
+
+  // ----------------------------------------------------------
+  // 5. LDR auto relay — runs every loop (not just every second)
+  //    Uses the ldrValue already read in step 1
+  // ----------------------------------------------------------
+  if (ldrAutoMode) {
+    bool isNight = (ldrValue < LDR_NIGHT_THRESHOLD);
+    if (isNight != relayState) {
+      setRelay(isNight);   // HIGH relay = bulb ON at night, LOW = bulb OFF at day
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 6. Door auto via ultrasonic
+  //    Blocked when doorManualMode = true (web override active)
+  // ----------------------------------------------------------
+  if (!doorManualMode) {
+    if      (distanceCm <= DOOR_DISTANCE_CM && !doorOpen) openDoor();
+    else if (distanceCm >  DOOR_DISTANCE_CM &&  doorOpen) closeDoor();
+  }
+
+  // ----------------------------------------------------------
+  // 7. Buzzer triggers — checked every loop
+  // ----------------------------------------------------------
+  bool waterLow = (totalVolumeMl <= WATER_LOW_ML);
+  bool gasAlert = (gasValue > GAS_THRESHOLD);
+
+  if (waterLow && buzzerMode == 0) {
+    // Re-arm: fire immediately first time, then every 15 s after
+    if (lastWaterAlarm == 0 || (now - lastWaterAlarm) >= 15000UL) {
+      startBuzzer(2);
+    }
+  }
+  if (gasAlert && buzzerMode == 0) {
+    startBuzzer(3);
+  }
+
+  // ----------------------------------------------------------
+  // 8. Send CSV to NodeMCU every 1 second
+  // ----------------------------------------------------------
+  if (now - previousSendMillis >= SEND_INTERVAL) {
+    previousSendMillis = now;
+
+    // Refresh DHT11 (slow sensor — only read every 1 s)
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t)) tempC    = t;
+    if (!isnan(h)) humidity = h;
+
+    // Temp alert (only checkable after DHT refresh)
+    if (tempC > TEMP_THRESHOLD && buzzerMode == 0) {
+      startBuzzer(3);
+    }
+
+    // CSV: ldr,gas,temp,humidity,waterMl,relayState,ldrAutoMode,distanceCm
+    Serial.print(ldrValue);              Serial.print(',');
+    Serial.print(gasValue);              Serial.print(',');
+    Serial.print(tempC,        1);       Serial.print(',');
+    Serial.print(humidity,     1);       Serial.print(',');
+    Serial.print(totalVolumeMl,1);       Serial.print(',');
+    Serial.print(relayState  ? 1 : 0);  Serial.print(',');
+    Serial.print(ldrAutoMode ? 1 : 0);  Serial.print(',');
+    Serial.println(distanceCm, 1);       // \n terminates the packet
+  }
+}
