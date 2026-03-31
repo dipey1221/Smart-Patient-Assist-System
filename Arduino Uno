@@ -1,5 +1,5 @@
 // ============================================================
-//  SMART HOME SYSTEM — Arduino Uno  (FIXED)
+//  SMART HOME SYSTEM — Arduino Uno 
 //
 //  ALL sensors handled here:
 //    HC-SR04  → pins 10 (TRIG), 11 (ECHO)
@@ -19,22 +19,6 @@
 //    RELAY_ON | RELAY_OFF | AUTO_MODE | RESET_WATER
 //    DOOR_OPEN | DOOR_CLOSE | DOOR_AUTO
 //
-//  BUG FIXES
-//  ---------
-//  FIX 1: Button — rewired for INPUT_PULLUP (LOW = pressed). Debounce
-//          logic rewritten with correct edge detection. Button now
-//          reliably toggles relay AND beeps.
-//  FIX 2: handleBuzzer() moved OUT of 1-second block → runs every loop
-//          so buzzer patterns are smooth and accurate.
-//  FIX 3: Water alarm re-arms every 15 s while water stays low.
-//          Previously it only ran inside the 1-second send block,
-//          so the pattern was effectively a 1-second "blip" not a
-//          10-second alarm.
-//  FIX 4: LDR read into a single shared variable per loop — no double-
-//          read. setRelay() helper keeps relay pin and relayState in sync.
-//  FIX 5: Door manual-override flag (doorManualMode) added.
-//          DOOR_OPEN / DOOR_CLOSE from web dashboard locks out the
-//          ultrasonic auto-logic until DOOR_AUTO is received.
 // ============================================================
 
 #include <DHT.h>
