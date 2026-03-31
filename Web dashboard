@@ -1,0 +1,588 @@
+// ============================================================
+//  SMART HOME SYSTEM — NodeMCU ESP8266
+//
+//  Role: WiFi AP + Web Dashboard + Serial bridge to Arduino
+//  NodeMCU has NO sensors — all data comes from Arduino.
+//
+//  Serial RX ← Arduino (every 1 s):
+//    ldr,gas,temp,humidity,waterMl,relayState,ldrAutoMode,distanceCm
+//
+//  Serial TX → Arduino (on demand):
+//    RELAY_ON | RELAY_OFF | AUTO_MODE | RESET_WATER
+//    DOOR_OPEN | DOOR_CLOSE | DOOR_AUTO
+//
+//  Dashboard: connect to "SmartHome_AP" / "12345678"
+//  Open browser → http://192.168.4.1
+//
+// 
+// ============================================================
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+
+// ---- Forward declarations ----
+void handleRoot();
+void handleStatus();
+void handleRelay();
+void handleDoor();
+void handleResetWater();
+void parseSerialData(String data);
+
+// ---- Access Point ----
+const char* ssid     = "SmartHome_AP";
+const char* password = "12345678";
+
+// ---- Thresholds (for alert flags in JSON) ----
+#define GAS_THRESHOLD     400
+#define TEMP_THRESHOLD    35.0f
+#define WATER_LOW_ML      30.0f
+#define DOOR_DISTANCE_CM   5.0f
+
+// ============================================================
+ESP8266WebServer server(80);
+
+// ---- Data received from Arduino ----
+int   ldrValue    = 0;
+int   gasValue    = 0;
+float tempC       = 0.0f;
+float humidity    = 0.0f;
+float waterMl     = 500.0f;
+bool  relayState  = false;
+bool  ldrAutoMode = true;
+float distanceCm  = 999.0f;
+
+// ---- Door state ----
+bool doorOpen       = false;
+bool doorManualMode = false;   // true = web has manual control
+
+// ---- Alert flags ----
+bool gasAlert   = false;
+bool tempAlert  = false;
+bool waterAlert = false;
+
+// ---- Serial receive buffer ----
+String serialBuffer = "";
+
+// ============================================================
+//  HTML Dashboard
+// ============================================================
+const char DASHBOARD[] PROGMEM = R"HTMLDOC(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SmartHome Control</title>
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@400;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:      #080c14;
+    --surface: #0d1520;
+    --border:  #1a2d45;
+    --accent:  #00d4ff;
+    --accent2: #00ff88;
+    --warn:    #ffaa00;
+    --danger:  #ff3355;
+    --text:    #c8dff0;
+    --dim:     #4a6a88;
+    --on:      #00ff88;
+    --off:     #ff3355;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: 'Rajdhani', sans-serif; font-size: 16px; min-height: 100vh;
+    background-image:
+      radial-gradient(ellipse at 20% 0%,  rgba(0,212,255,.06) 0%, transparent 60%),
+      radial-gradient(ellipse at 80% 100%, rgba(0,255,136,.04) 0%, transparent 60%);
+  }
+  header {
+    padding: 18px 24px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    background: rgba(13,21,32,.95); position: sticky; top: 0; z-index: 99;
+    backdrop-filter: blur(10px);
+  }
+  header h1 {
+    font-size: 1.5rem; font-weight: 700; letter-spacing: 3px;
+    color: var(--accent); text-transform: uppercase;
+    text-shadow: 0 0 20px rgba(0,212,255,.5);
+  }
+  .live-dot {
+    display: flex; align-items: center; gap: 8px;
+    font-family: 'Share Tech Mono', monospace; font-size: .75rem;
+    color: var(--accent2); letter-spacing: 1px;
+  }
+  .live-dot::before {
+    content: ''; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent2); animation: pulse-dot 1.5s infinite;
+  }
+  @keyframes pulse-dot { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.3;transform:scale(.7)} }
+
+  main { padding: 20px 16px 40px; max-width: 960px; margin: 0 auto; }
+
+  #alert-banner {
+    display: none;
+    background: linear-gradient(90deg,rgba(255,51,85,.15),rgba(255,51,85,.05));
+    border: 1px solid var(--danger); border-radius: 10px;
+    padding: 12px 18px; margin-bottom: 20px;
+    font-family: 'Share Tech Mono', monospace;
+    font-size: .85rem; color: var(--danger); letter-spacing: 1px;
+    animation: blink-border 1s infinite;
+  }
+  @keyframes blink-border { 50%{ border-color: rgba(255,51,85,.3); } }
+  #alert-banner.active { display: block; }
+  .alert-list { list-style: none; }
+  .alert-list li::before { content: "\26A0 "; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 16px; margin-bottom: 16px;
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px;
+    position: relative; overflow: hidden; transition: border-color .3s, box-shadow .3s;
+  }
+  .card::before {
+    content:''; position:absolute; top:0;left:0;right:0;height:2px;
+    background: linear-gradient(90deg, var(--accent), transparent);
+  }
+  .card.alert-card { border-color: var(--danger); box-shadow: 0 0 20px rgba(255,51,85,.2); }
+  .card.alert-card::before { background: linear-gradient(90deg, var(--danger), transparent); }
+
+  .card-icon  { font-size: 1.5rem; margin-bottom: 8px; display: block; }
+  .card-label { font-size: .75rem; font-weight: 600; letter-spacing: 2px;
+                color: var(--dim); text-transform: uppercase; margin-bottom: 6px; }
+  .card-value {
+    font-family: 'Share Tech Mono', monospace; font-size: 2.2rem;
+    font-weight: 700; color: var(--accent); line-height: 1; margin-bottom: 4px;
+    text-shadow: 0 0 15px rgba(0,212,255,.4);
+  }
+  .card-value.warn   { color: var(--warn);   text-shadow: 0 0 15px rgba(255,170,0,.4); }
+  .card-value.danger { color: var(--danger); text-shadow: 0 0 15px rgba(255,51,85,.4); }
+  .card-value.ok     { color: var(--accent2);text-shadow: 0 0 15px rgba(0,255,136,.4); }
+  .card-sub { font-size: .8rem; color: var(--dim); font-family: 'Share Tech Mono', monospace; }
+
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 12px; border-radius: 20px;
+    font-size: .75rem; font-weight: 700; letter-spacing: 1px;
+    text-transform: uppercase; font-family: 'Share Tech Mono', monospace;
+  }
+  .pill-on   { background:rgba(0,255,136,.12); color:var(--on);  border:1px solid rgba(0,255,136,.3); }
+  .pill-off  { background:rgba(255,51,85,.12); color:var(--off); border:1px solid rgba(255,51,85,.3); }
+  .pill-warn { background:rgba(255,170,0,.12); color:var(--warn);border:1px solid rgba(255,170,0,.3); }
+  .pill-dot  { width:6px;height:6px;border-radius:50%;background:currentColor;animation:pulse-dot 1.5s infinite; }
+
+  .btn-group { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .btn {
+    flex: 1; padding: 10px 10px;
+    font-family: 'Rajdhani', sans-serif; font-size: .82rem;
+    font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase;
+    border: none; border-radius: 8px; cursor: pointer; transition: all .2s; min-width: 70px;
+  }
+  .btn-on   { background:rgba(0,255,136,.12); color:var(--on);   border:1px solid rgba(0,255,136,.4); }
+  .btn-on:hover  { background:rgba(0,255,136,.25); box-shadow:0 0 15px rgba(0,255,136,.3); }
+  .btn-off  { background:rgba(255,51,85,.10);  color:var(--off);  border:1px solid rgba(255,51,85,.3); }
+  .btn-off:hover { background:rgba(255,51,85,.22);  box-shadow:0 0 15px rgba(255,51,85,.3); }
+  .btn-auto { background:rgba(0,212,255,.10); color:var(--accent);border:1px solid rgba(0,212,255,.3); }
+  .btn-auto:hover{ background:rgba(0,212,255,.22); box-shadow:0 0 15px rgba(0,212,255,.3); }
+  .btn-warn {
+    background:rgba(255,170,0,.10); color:var(--warn);
+    border:1px solid rgba(255,170,0,.3);
+    flex:none; width:100%; margin-top:6px;
+  }
+  .btn-warn:hover { background:rgba(255,170,0,.22); box-shadow:0 0 15px rgba(255,170,0,.3); }
+
+  .water-bar-wrap { background:rgba(255,255,255,.05); border-radius:6px; height:8px; margin:10px 0 4px; overflow:hidden; }
+  .water-bar { height:100%; border-radius:6px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .8s ease; }
+  .water-bar.low { background:linear-gradient(90deg,var(--warn),var(--danger)); }
+
+  .door-visual { font-size:3rem; text-align:center; margin:10px 0; transition:all .5s;
+                 filter:drop-shadow(0 0 10px rgba(0,212,255,.3)); }
+  .door-visual.open { transform:rotateY(20deg); }
+
+  .dist-bar-wrap { background:rgba(255,255,255,.05); border-radius:6px; height:6px; margin:8px 0; overflow:hidden; }
+  .dist-bar { height:100%; border-radius:6px; background:linear-gradient(90deg,var(--danger),var(--warn),var(--accent2)); transition:width .5s ease; }
+
+  .section-title {
+    font-size:.7rem; letter-spacing:3px; color:var(--dim); text-transform:uppercase;
+    margin:24px 0 12px; border-left:2px solid var(--accent); padding-left:10px;
+  }
+  .card-wide { grid-column: 1 / -1; }
+  .mode-badge {
+    position:absolute; top:14px; right:14px;
+    font-size:.65rem; font-family:'Share Tech Mono',monospace;
+    letter-spacing:1px; color:var(--dim);
+    background:rgba(255,255,255,.04); padding:3px 8px;
+    border-radius:4px; border:1px solid var(--border);
+  }
+  #last-update {
+    font-family:'Share Tech Mono',monospace; font-size:.7rem;
+    color:var(--dim); text-align:right; padding:8px 0;
+  }
+  @media(max-width:480px) { .card-value{font-size:1.8rem;} header h1{font-size:1.1rem;} }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>&#9889; SmartHome</h1>
+  <div class="live-dot">LIVE</div>
+</header>
+
+<main>
+
+  <div id="alert-banner">
+    <ul id="alert-list" class="alert-list"></ul>
+  </div>
+
+  <!-- Environment -->
+  <div class="section-title">Environment Sensors</div>
+  <div class="grid">
+
+    <div class="card" id="card-temp">
+      <span class="card-icon">&#127777;&#65039;</span>
+      <div class="card-label">Temperature</div>
+      <div class="card-value" id="val-temp">--</div>
+      <div class="card-sub"  id="sub-temp">Humidity: --%</div>
+    </div>
+
+    <div class="card" id="card-gas">
+      <span class="card-icon">&#128168;</span>
+      <div class="card-label">Gas Level</div>
+      <div class="card-value" id="val-gas">--</div>
+      <div class="card-sub"  id="sub-gas">Threshold: 400</div>
+    </div>
+
+    <div class="card">
+      <span class="card-icon">&#128161;</span>
+      <div class="card-label">Light (LDR)</div>
+      <div class="card-value" id="val-ldr">--</div>
+      <div class="card-sub"  id="sub-ldr">Detecting...</div>
+    </div>
+
+  </div>
+
+  <!-- Water -->
+  <div class="section-title">Water / IV Flow Monitor</div>
+  <div class="grid">
+    <div class="card card-wide" id="card-water">
+      <span class="card-icon">&#128167;</span>
+      <div class="card-label">Remaining Volume</div>
+      <div class="card-value" id="val-water">--</div>
+      <div class="water-bar-wrap">
+        <div class="water-bar" id="water-bar" style="width:100%"></div>
+      </div>
+      <div class="card-sub" id="sub-water">Initial: 500 mL</div>
+      <button class="btn btn-warn" onclick="resetWater()">&#8634; RESET TO 500 mL</button>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="section-title">Device Control</div>
+  <div class="grid">
+
+    <!-- Relay / Bulb -->
+    <div class="card">
+      <div class="mode-badge" id="mode-badge-relay">AUTO</div>
+      <span class="card-icon">&#128161;</span>
+      <div class="card-label">Bulb Control</div>
+      <div id="relay-status" class="status-pill pill-off">
+        <span class="pill-dot"></span> OFF
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-on"   onclick="relayCmd('on')">ON</button>
+        <button class="btn btn-off"  onclick="relayCmd('off')">OFF</button>
+        <button class="btn btn-auto" onclick="relayCmd('auto')">AUTO</button>
+      </div>
+    </div>
+
+    <!-- Door — OPEN / CLOSE / AUTO -->
+    <div class="card">
+      <div class="mode-badge" id="mode-badge-door">AUTO</div>
+      <span class="card-icon">&#128682;</span>
+      <div class="card-label">Door Control</div>
+      <div class="door-visual" id="door-icon">&#128682;</div>
+      <div id="door-status" class="status-pill pill-off">
+        <span class="pill-dot"></span> CLOSED
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-on"   onclick="doorCmd('open')">OPEN</button>
+        <button class="btn btn-off"  onclick="doorCmd('close')">CLOSE</button>
+        <button class="btn btn-auto" onclick="doorCmd('auto')">AUTO</button>
+      </div>
+      <div class="card-sub" id="sub-door" style="margin-top:8px;">
+        AUTO: ultrasonic controls door
+      </div>
+    </div>
+
+    <!-- Distance -->
+    <div class="card">
+      <span class="card-icon">&#128225;</span>
+      <div class="card-label">Distance &#8212; HC-SR04</div>
+      <div class="card-value" id="val-dist">--</div>
+      <div class="dist-bar-wrap">
+        <div class="dist-bar" id="dist-bar" style="width:0%"></div>
+      </div>
+      <div class="card-sub" id="sub-dist">Auto-opens at &le; 5 cm</div>
+    </div>
+
+  </div>
+
+  <div id="last-update">Last update: --</div>
+
+</main>
+
+<script>
+  var doorManual = false;
+
+  function fetchStatus() {
+    fetch('/status')
+      .then(function(r){ return r.json(); })
+      .then(function(d){ updateDashboard(d); })
+      .catch(function(){});
+  }
+  setInterval(fetchStatus, 1000);
+  fetchStatus();
+
+  function updateDashboard(d) {
+    document.getElementById('last-update').textContent =
+      'Last update: ' + new Date().toLocaleTimeString();
+
+    // Temperature
+    var tempEl = document.getElementById('val-temp');
+    tempEl.textContent = d.temp.toFixed(1) + ' \u00B0C';
+    tempEl.className = 'card-value ' + (d.tempAlert ? 'danger' : 'ok');
+    document.getElementById('sub-temp').textContent = 'Humidity: ' + d.humidity.toFixed(1) + '%';
+    document.getElementById('card-temp').className = 'card' + (d.tempAlert ? ' alert-card' : '');
+
+    // Gas
+    var gasEl = document.getElementById('val-gas');
+    gasEl.textContent = d.gas;
+    gasEl.className = 'card-value ' + (d.gasAlert ? 'danger' : (d.gas > 300 ? 'warn' : 'ok'));
+    document.getElementById('sub-gas').textContent = d.gasAlert ? '\u26A0 GAS LEAK DETECTED' : 'Status: Normal';
+    document.getElementById('card-gas').className = 'card' + (d.gasAlert ? ' alert-card' : '');
+
+    // LDR
+    var ldrEl = document.getElementById('val-ldr');
+    ldrEl.textContent = d.ldr;
+    ldrEl.className = 'card-value ' + (d.ldr < 400 ? 'warn' : 'ok');
+    document.getElementById('sub-ldr').textContent =
+      d.ldr < 400 ? '\uD83C\uDF19 Night Mode' : '\u2600\uFE0F Day Mode';
+
+    // Water
+    var pct = Math.max(0, Math.min(100, (d.water / 500) * 100));
+    var waterEl = document.getElementById('val-water');
+    waterEl.textContent = d.water.toFixed(1) + ' mL';
+    waterEl.className = 'card-value ' + (d.waterAlert ? 'danger' : (pct < 20 ? 'warn' : 'ok'));
+    document.getElementById('water-bar').style.width = pct + '%';
+    document.getElementById('water-bar').className = 'water-bar' + (d.waterAlert ? ' low' : '');
+    document.getElementById('sub-water').textContent =
+      d.waterAlert ? '\u26A0 CRITICALLY LOW \u2014 REFILL NOW'
+                   : 'Initial: 500 mL | Remaining: ' + pct.toFixed(0) + '%';
+    document.getElementById('card-water').className =
+      'card card-wide' + (d.waterAlert ? ' alert-card' : '');
+
+    // Relay
+    var relayPill = document.getElementById('relay-status');
+    relayPill.className = 'status-pill ' + (d.relay ? 'pill-on' : 'pill-off');
+    relayPill.innerHTML = '<span class="pill-dot"></span> ' + (d.relay ? 'ON' : 'OFF');
+    document.getElementById('mode-badge-relay').textContent = d.ldrAuto ? 'AUTO' : 'MANUAL';
+
+    // Door
+    doorManual = d.doorManual;
+    var doorPill = document.getElementById('door-status');
+    doorPill.className = 'status-pill ' + (d.door ? 'pill-on' : 'pill-off');
+    doorPill.innerHTML = '<span class="pill-dot"></span> ' + (d.door ? 'OPEN' : 'CLOSED');
+    document.getElementById('door-icon').textContent = d.door ? '\uD83D\uDD13' : '\uD83D\uDEAA';
+    document.getElementById('door-icon').className = 'door-visual' + (d.door ? ' open' : '');
+    document.getElementById('mode-badge-door').textContent = d.doorManual ? 'MANUAL' : 'AUTO';
+    document.getElementById('sub-door').textContent =
+      d.doorManual ? 'Manual override active' : 'AUTO: ultrasonic controls door';
+
+    // Distance
+    var dist = d.distance;
+    var distEl = document.getElementById('val-dist');
+    distEl.textContent = dist >= 999 ? '> 4 m' : dist.toFixed(1) + ' cm';
+    distEl.className = 'card-value ' + (dist <= 5 ? 'danger' : (dist <= 20 ? 'warn' : 'ok'));
+    var distPct = Math.max(0, Math.min(100, (1 - dist / 100) * 100));
+    document.getElementById('dist-bar').style.width = distPct + '%';
+    document.getElementById('sub-dist').textContent =
+      dist <= 5 ? '\uD83D\uDEB6 Person Detected \u2014 Door Auto-Opening'
+                : 'Auto-opens at \u2264 5 cm';
+
+    // Alert banner
+    var alerts = [];
+    if (d.tempAlert)  alerts.push('Temperature HIGH: ' + d.temp.toFixed(1) + ' \u00B0C');
+    if (d.gasAlert)   alerts.push('GAS LEAK DETECTED \u2014 value: ' + d.gas);
+    if (d.waterAlert) alerts.push('Water CRITICALLY LOW: ' + d.water.toFixed(1) + ' mL');
+    if (dist <= 5)    alerts.push('Person at door \u2014 ' + dist.toFixed(1) + ' cm');
+
+    var banner = document.getElementById('alert-banner');
+    var list   = document.getElementById('alert-list');
+    if (alerts.length > 0) {
+      list.innerHTML = alerts.map(function(a){ return '<li>' + a + '</li>'; }).join('');
+      banner.classList.add('active');
+    } else {
+      banner.classList.remove('active');
+    }
+  }
+
+  function relayCmd(cmd) { fetch('/relay?cmd=' + cmd); }
+
+  // door: 'open' | 'close' | 'auto'
+  function doorCmd(cmd) { fetch('/door?cmd=' + cmd); }
+
+  function resetWater() { fetch('/resetwater'); }
+</script>
+</body>
+</html>
+)HTMLDOC";
+
+// ============================================================
+//  HTTP handlers
+// ============================================================
+
+void handleRoot() {
+  server.send_P(200, "text/html", DASHBOARD);
+}
+
+void handleStatus() {
+  gasAlert   = (gasValue > GAS_THRESHOLD);
+  tempAlert  = (tempC    > TEMP_THRESHOLD);
+  waterAlert = (waterMl  <= WATER_LOW_ML);
+
+  // Mirror auto-door state: if not in manual mode, follow distance
+  if (!doorManualMode) {
+    doorOpen = (distanceCm <= DOOR_DISTANCE_CM);
+  }
+
+  String json = "{";
+  json += "\"temp\":"       + String(tempC,       1) + ",";
+  json += "\"humidity\":"   + String(humidity,    1) + ",";
+  json += "\"gas\":"        + String(gasValue)        + ",";
+  json += "\"ldr\":"        + String(ldrValue)        + ",";
+  json += "\"water\":"      + String(waterMl,     1) + ",";
+  json += "\"relay\":"      + String(relayState  ? "true" : "false") + ",";
+  json += "\"ldrAuto\":"    + String(ldrAutoMode ? "true" : "false") + ",";
+  json += "\"door\":"       + String(doorOpen    ? "true" : "false") + ",";
+  json += "\"doorManual\":" + String(doorManualMode ? "true" : "false") + ",";
+  json += "\"distance\":"   + String(distanceCm, 1) + ",";
+  json += "\"tempAlert\":"  + String(tempAlert   ? "true" : "false") + ",";
+  json += "\"gasAlert\":"   + String(gasAlert    ? "true" : "false") + ",";
+  json += "\"waterAlert\":" + String(waterAlert  ? "true" : "false");
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+void handleRelay() {
+  if (server.hasArg("cmd")) {
+    String cmd = server.arg("cmd");
+    if (cmd == "on") {
+      Serial.println("RELAY_ON");
+      relayState  = true;
+      ldrAutoMode = false;
+    } else if (cmd == "off") {
+      Serial.println("RELAY_OFF");
+      relayState  = false;
+      ldrAutoMode = false;
+    } else if (cmd == "auto") {
+      Serial.println("AUTO_MODE");
+      ldrAutoMode = true;
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleDoor() {
+  if (server.hasArg("cmd")) {
+    String cmd = server.arg("cmd");
+    if (cmd == "open") {
+      Serial.println("DOOR_OPEN");
+      doorManualMode = true;
+      doorOpen       = true;
+    } else if (cmd == "close") {
+      Serial.println("DOOR_CLOSE");
+      doorManualMode = true;
+      doorOpen       = false;
+    } else if (cmd == "auto") {
+      // Release manual lock — Arduino ultrasonic takes over again
+      Serial.println("DOOR_AUTO");
+      doorManualMode = false;
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleResetWater() {
+  Serial.println("RESET_WATER");
+  waterMl = 500.0f;
+  server.send(200, "text/plain", "OK");
+}
+
+// ============================================================
+//  Parse CSV from Arduino
+//  Format: ldr,gas,temp,humidity,waterMl,relayState,ldrAutoMode,distanceCm
+// ============================================================
+void parseSerialData(String data) {
+  String tokens[8];
+  int tokenIdx = 0, idx = 0;
+
+  for (int i = 0; i <= (int)data.length() && tokenIdx < 8; i++) {
+    if (i == (int)data.length() || data[i] == ',') {
+      tokens[tokenIdx++] = data.substring(idx, i);
+      idx = i + 1;
+    }
+  }
+
+  if (tokenIdx >= 8) {
+    ldrValue    = tokens[0].toInt();
+    gasValue    = tokens[1].toInt();
+    tempC       = tokens[2].toFloat();
+    humidity    = tokens[3].toFloat();
+    waterMl     = tokens[4].toFloat();
+    relayState  = (tokens[5].toInt() == 1);
+    ldrAutoMode = (tokens[6].toInt() == 1);
+    distanceCm  = tokens[7].toFloat();
+  }
+}
+
+// ============================================================
+//  setup()
+// ============================================================
+void setup() {
+  Serial.begin(9600);
+
+  WiFi.softAP(ssid, password);
+
+  server.on("/",           HTTP_GET, handleRoot);
+  server.on("/status",     HTTP_GET, handleStatus);
+  server.on("/relay",      HTTP_GET, handleRelay);
+  server.on("/door",       HTTP_GET, handleDoor);
+  server.on("/resetwater", HTTP_GET, handleResetWater);
+
+  server.begin();
+}
+
+// ============================================================
+//  loop()
+// ============================================================
+void loop() {
+  server.handleClient();
+
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      serialBuffer.trim();
+      if (serialBuffer.length() > 0) {
+        parseSerialData(serialBuffer);
+      }
+      serialBuffer = "";
+    } else if (c != '\r') {
+      serialBuffer += c;
+    }
+  }
+}
